@@ -773,6 +773,26 @@ impl<'a> DissectorSubTree<'a> {
         DissectorItem::new(self, self.tvb, item)
     }
 
+    // Add a float field value which does not pull data from the packet or increment the index
+    pub unsafe fn add_field_float_value(
+        &mut self,
+        field_handle: c_int,
+        index: IndexPosition,
+        length: c_int,
+        value: f32,
+    ) -> DissectorItem {
+        let item = proto_tree_add_float(
+            self.subtree_node,
+            field_handle,
+            self.tvb,
+            self.enum_to_index_position(index),
+            length,
+            value,
+        );
+
+        DissectorItem::new(self, self.tvb, item)
+    }
+
     // Add a uint64 field value which does not pull data from the packet or increment the index
     pub unsafe fn add_field_uint64_value(
         &mut self,
@@ -841,6 +861,109 @@ impl<'a> DissectorSubTree<'a> {
     pub unsafe fn get_top_item(&mut self) -> DissectorItem {
         DissectorItem::new(self, self.tvb, self.top_item)
     }
+
+    // Get the custom (enterprise-scoped) pcapng options recorded on the frame
+    // being dissected, in the order the capture file lists them.
+    //
+    // These live in the capture file's metadata rather than in the packet
+    // bytes, so they never appear in the tvb: a capture tool can describe a
+    // packet without altering it. Wireshark preserves them on the record but
+    // never displays them, which is what this is for. Returns an empty vector
+    // for a capture format that carries no such options.
+    pub unsafe fn frame_custom_options(&self) -> Vec<CustomOption> {
+        let mut options: Vec<CustomOption> = Vec::new();
+
+        if self.pinfo.is_null() {
+            return options;
+        }
+
+        let rec = (*self.pinfo).rec;
+        if rec.is_null() {
+            return options;
+        }
+
+        let block = (*rec).block;
+        if block.is_null() {
+            return options;
+        }
+
+        wtap_block_foreach_option(
+            block,
+            Some(collect_custom_option),
+            &mut options as *mut Vec<CustomOption> as *mut c_void,
+        );
+
+        options
+    }
+}
+
+// A custom (enterprise-scoped) pcapng option read off a frame
+#[derive(Clone, Debug)]
+pub struct CustomOption {
+    // The pcapng option code: 2988/2989 for options a reader should copy when
+    // rewriting a file, 19372/19373 for ones it should not
+    pub option_id: u32,
+
+    // The IANA Private Enterprise Number the option's meaning is scoped to
+    pub pen: u32,
+
+    // The option's bytes, after the enterprise number
+    pub value: Vec<u8>,
+}
+
+// `wtap_block_foreach_option` callback used by `frame_custom_options`, which
+// collects every custom option into the `Vec<CustomOption>` passed as user
+// data. Always returns true, so iteration covers the whole option list.
+unsafe extern "C" fn collect_custom_option(
+    _block: wtap_block_t,
+    option_id: c_uint,
+    option_type: wtap_opttype_e,
+    option: *mut wtap_optval_t,
+    user_data: *mut c_void,
+) -> bool {
+    if option.is_null() || user_data.is_null() {
+        return true;
+    }
+
+    // Wireshark keeps the two kinds of custom option in different arms of the
+    // value union: a UTF-8 one as a NUL-terminated string, a binary one as a
+    // pointer and a length. Reading the wrong arm reads the wrong bytes, so
+    // the option's type is what picks the arm - never its code.
+    let (pen, value) = if option_type == wtap_opttype_e_WTAP_OPTTYPE_CUSTOM_STRING {
+        let custom = (*option).custom_stringval;
+
+        if custom.string.is_null() {
+            return true;
+        }
+
+        (custom.pen, CStr::from_ptr(custom.string).to_bytes().to_vec())
+    } else if option_type == wtap_opttype_e_WTAP_OPTTYPE_CUSTOM_BINARY {
+        let custom = (*option).custom_binaryval;
+
+        if custom.data.custom_data.is_null() {
+            return true;
+        }
+
+        (
+            custom.pen,
+            std::slice::from_raw_parts(
+                custom.data.custom_data as *const u8,
+                custom.data.custom_data_len,
+            )
+            .to_vec(),
+        )
+    } else {
+        return true;
+    };
+
+    let options = &mut *(user_data as *mut Vec<CustomOption>);
+    options.push(CustomOption {
+        option_id,
+        pen,
+        value,
+    });
+
+    true
 }
 
 pub struct DissectorItem<'a> {
