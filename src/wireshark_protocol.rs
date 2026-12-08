@@ -13,6 +13,38 @@ pub type WiresharkProtocolRegistration = WiresharkProtocol;
 // module-wide singleton.
 static mut PLUGIN: Option<Rc<RefCell<WiresharkPlugin>>> = None;
 
+// How many `DissectorSubTree::call_protocol` calls are in progress. A protocol called by another
+// protocol of this plugin leaves the info column alone, so the caller's summary survives; a
+// protocol Wireshark calls directly clears it first, as usual.
+static mut CALL_DEPTH: u32 = 0;
+
+// The init routines protocols asked for (see `WiresharkProtocolDefinition::set_init_routine`), run
+// by one routine registered with Wireshark
+static mut INIT_ROUTINES: Vec<fn()> = Vec::new();
+
+unsafe extern "C" fn init_routines() {
+    for routine in (*std::ptr::addr_of!(INIT_ROUTINES)).iter() {
+        routine();
+    }
+}
+
+// Declared here because epan-sys doesn't bind `epan/dissectors/packet-tcp.h`; libwireshark
+// exports it.
+extern "C" {
+    fn tcp_dissect_pdus(
+        tvb: *mut tvbuff_t,
+        pinfo: *mut packet_info,
+        tree: *mut proto_tree,
+        proto_desegment: bool,
+        fixed_len: c_uint,
+        get_pdu_len: Option<
+            unsafe extern "C" fn(*mut packet_info, *mut tvbuff_t, c_int, *mut c_void) -> c_uint,
+        >,
+        dissect_pdu: dissector_t,
+        dissect_data: *mut c_void,
+    );
+}
+
 // Plugin definition table.
 static PROTO_PLUGIN: proto_plugin = proto_plugin {
     register_protoinfo: Some(proto_register_foo),
@@ -104,11 +136,6 @@ impl WiresharkPlugin {
     // Adds a protocol to the plugin that has been successfully registered
     fn add_registered_protocol(&mut self, id: &str, protocol: WiresharkProtocol) {
         self.protocols.insert(id.to_string(), protocol);
-    }
-
-    // Gets a protocol by its ID
-    fn get_registered_protocol(&self, id: &str) -> &WiresharkProtocol {
-        self.protocols.get(id).unwrap()
     }
 
     // Allocates a C string in the global allocator. These strings are guarenteed to be valid
@@ -218,6 +245,21 @@ pub struct WiresharkProtocolDefinition {
     fields: Vec<WiresharkFieldDefinition>,
     match_definitions: Vec<WiresharkMatchDefinition>,
     num_ett_fields: usize,
+    tcp_pdus: Option<TcpPdus>,
+    init_routine: Option<fn()>,
+}
+
+// How a protocol carried over TCP splits the byte stream into PDUs (see
+// `WiresharkProtocolDefinition::set_tcp_pdus`)
+#[derive(Clone, Copy)]
+pub struct TcpPdus {
+    // The fewest bytes `pdu_len` needs to see to work out a PDU's length
+    pub fixed_len: u32,
+
+    // The length of the PDU starting at the beginning of the given bytes (at least `fixed_len` of
+    // them). Returning more than the bytes available asks TCP to reassemble that many; returning 0
+    // makes the rest of the segment one (malformed) PDU.
+    pub pdu_len: fn(&[u8]) -> u32,
 }
 
 impl WiresharkProtocolDefinition {
@@ -231,7 +273,22 @@ impl WiresharkProtocolDefinition {
             fields: Vec::new(),
             match_definitions: Vec::new(),
             num_ett_fields: 1,
+            tcp_pdus: None,
+            init_routine: None,
         }
+    }
+
+    // Run `routine` before each capture is dissected (when a file is opened or reloaded), to reset
+    // state the protocol keeps across frames
+    pub fn set_init_routine(&mut self, routine: fn()) {
+        self.init_routine = Some(routine);
+    }
+
+    // Split the protocol's data into PDUs with Wireshark's `tcp_dissect_pdus` when TCP calls it,
+    // so a PDU split across segments is reassembled first and several PDUs in one segment are
+    // dissected one by one. Each PDU gets its own protocol item and dissector callback call.
+    pub fn set_tcp_pdus(&mut self, tcp_pdus: TcpPdus) {
+        self.tcp_pdus = Some(tcp_pdus);
     }
 
     // Add a field definition to the protocol
@@ -282,6 +339,11 @@ struct WiresharkMatchDefinition {
 pub enum WiresharkMatchType {
     UInt32(u32),
     String(String),
+    /// Like `UInt32`, but also creates a preference (e.g. "TCP port") so users can change the value
+    UInt32WithPreference(u32),
+    /// A range of values such as `"9000,9100-9105"` (may be empty), with a preference so users
+    /// can change it
+    RangeWithPreference(String),
 }
 
 struct FieldHandle {
@@ -312,6 +374,13 @@ pub struct WiresharkProtocol {
     // Pending match conditions for this protocol that have not yet been registered
     match_definitions: Option<Vec<WiresharkMatchDefinition>>,
 
+    // The protocol's dissector handle, registered under the protocol's filter name so other protocols (and
+    // `DissectorSubTree::call_protocol`) can find it
+    handle: dissector_handle_t,
+
+    // How to split a TCP stream into PDUs, if the protocol runs over TCP
+    tcp_pdus: Option<TcpPdus>,
+
     // A buffer that is used to format a rust string into a null terminated string before it is copied into an API function 
     nullterm_buffer: RefCell<Vec<u8>>,
 }
@@ -339,6 +408,8 @@ impl WiresharkProtocol {
             id: null(),
             dissector_fn: dissector_fn,
             match_definitions: Some(match_definitions),
+            handle: null_mut(),
+            tcp_pdus: None,
             ett_handles_ptrs: Vec::with_capacity(num_ett),
             nullterm_buffer: RefCell::new(Vec::with_capacity(1024))
         };
@@ -347,12 +418,16 @@ impl WiresharkProtocol {
         obj.id = id_str;
 
         // Register the protocol itself
+        let filter_str = plugin.alloc_string(filter);
         obj.proto_handle = proto_register_protocol(
             plugin.alloc_string(name),
             id_str,
-            plugin.alloc_string(filter),
+            filter_str,
         );
         assert!(obj.proto_handle >= 0);
+
+        // Named after the filter name, which (unlike the display ID) is lowercase and unique
+        obj.handle = register_dissector(filter_str, Some(dissection_dispatcher), obj.proto_handle);
 
         obj.ett_handles.resize(num_ett, -1);
 
@@ -461,8 +536,9 @@ impl WiresharkProtocol {
         start_index: c_int,
         ett_index: c_int,
         length: c_int,
+        data: *mut c_void,
     ) -> DissectorSubTree<'a> {
-        return DissectorSubTree::new(
+        let mut subtree = DissectorSubTree::new(
             self,
             self.get_proto_handle(),
             pinfo,
@@ -472,6 +548,9 @@ impl WiresharkProtocol {
             ett_index,
             length,
         );
+        subtree.root = tree;
+        subtree.data = data;
+        subtree
     }
 
     // Convert a rust string to a temporary null terminated C string using a
@@ -589,6 +668,20 @@ pub struct DissectorSubTree<'a> {
     proto: &'a WiresharkProtocol,
     cur_index: c_int,
     length: c_int,
+    // The tree the protocol's own item was added to, where protocols it calls add theirs
+    root: *mut _proto_node,
+    // The data pointer the protocol was called with (see `call_protocol`)
+    data: *mut c_void,
+}
+
+// The bytes `DissectorSubTree::call_protocol` hands to another protocol
+pub enum SubBuffer<'b> {
+    // A range of this protocol's buffer; a length of -1 runs to its end
+    Range { offset: c_int, length: c_int },
+
+    // Bytes that aren't in the buffer as they are (reassembled or decoded, say), shown in their own
+    // tab under `name`
+    Bytes { bytes: &'b [u8], name: &'b str },
 }
 
 impl<'a> DissectorSubTree<'a> {
@@ -621,6 +714,8 @@ impl<'a> DissectorSubTree<'a> {
             tvb: tvb,
             cur_index: start_index,
             length: length,
+            root: parent,
+            data: null_mut(),
         };
 
         return obj;
@@ -793,6 +888,48 @@ impl<'a> DissectorSubTree<'a> {
         DissectorItem::new(self, self.tvb, item)
     }
 
+    // Add a signed integer field value (up to 32 bits) which does not pull data from the packet or
+    // increment the index
+    pub unsafe fn add_field_int_value(
+        &mut self,
+        field_handle: c_int,
+        index: IndexPosition,
+        length: c_int,
+        value: i32,
+    ) -> DissectorItem {
+        let item = proto_tree_add_int(
+            self.subtree_node,
+            field_handle,
+            self.tvb,
+            self.enum_to_index_position(index),
+            length,
+            value,
+        );
+
+        DissectorItem::new(self, self.tvb, item)
+    }
+
+    // Add a signed 64-bit integer field value which does not pull data from the packet or increment
+    // the index
+    pub unsafe fn add_field_int64_value(
+        &mut self,
+        field_handle: c_int,
+        index: IndexPosition,
+        length: c_int,
+        value: i64,
+    ) -> DissectorItem {
+        let item = proto_tree_add_int64(
+            self.subtree_node,
+            field_handle,
+            self.tvb,
+            self.enum_to_index_position(index),
+            length,
+            value,
+        );
+
+        DissectorItem::new(self, self.tvb, item)
+    }
+
     // Add a uint64 field value which does not pull data from the packet or increment the index
     pub unsafe fn add_field_uint64_value(
         &mut self,
@@ -816,7 +953,7 @@ impl<'a> DissectorSubTree<'a> {
     // Create a new subtree item and return the subtree management object.
     // The field (given by field_id) will be inserted as a zero length" field and the subtree will be created with size "length" off of that. 
     pub unsafe fn push_subtree(&mut self, field_handle: c_int, index: IndexPosition, length: c_int, ett_index: c_int) -> DissectorSubTree {
-        let subtree_tree = DissectorSubTree::new(
+        let mut subtree_tree = DissectorSubTree::new(
             self.proto,
             field_handle,
             self.pinfo,
@@ -826,6 +963,8 @@ impl<'a> DissectorSubTree<'a> {
             ett_index,
             length,
         );
+        subtree_tree.root = self.root;
+        subtree_tree.data = self.data;
 
         self.cur_index += length;
         subtree_tree
@@ -845,6 +984,8 @@ impl<'a> DissectorSubTree<'a> {
             length,
         );
 
+        subtree_tree.root = self.root;
+        subtree_tree.data = self.data;
         subtree_tree.get_top_item().set_generated();
 
         subtree_tree
@@ -855,6 +996,84 @@ impl<'a> DissectorSubTree<'a> {
         let cinfo = (*self.pinfo).cinfo;
         let str = self.proto.to_temp_cstring_fast(info);
         col_add_str(cinfo, COL_INFO as i32, str);
+    }
+
+    // Append to the info column, separated from what's already there by `separator` (nothing is
+    // added before the first text)
+    pub unsafe fn append_info_column(&mut self, separator: &str, info: &str) {
+        let cinfo = (*self.pinfo).cinfo;
+        let (Ok(separator), Ok(info)) = (CString::new(separator), CString::new(info)) else {
+            return;
+        };
+        col_append_sep_str(cinfo, COL_INFO as i32, separator.as_ptr(), info.as_ptr());
+    }
+
+    // The data pointer this protocol was called with: whatever the calling protocol passed to
+    // `call_protocol`, or whatever Wireshark's own caller passed (often null)
+    pub fn data(&self) -> *mut c_void {
+        self.data
+    }
+
+    // The frame's source and destination ports (TCP or UDP), or 0 when it has none
+    pub unsafe fn ports(&self) -> (u32, u32) {
+        ((*self.pinfo).srcport, (*self.pinfo).destport)
+    }
+
+    // The value (e.g. the TCP port) the dissector table matched to call this protocol, or the one
+    // that called it; 0 if none
+    pub unsafe fn match_uint(&self) -> u32 {
+        (*self.pinfo).match_uint
+    }
+
+    // The number of the frame being dissected (1 for the first)
+    pub unsafe fn frame_number(&self) -> u32 {
+        (*self.pinfo).num
+    }
+
+    // Whether the frame has been dissected before: false on the first, sequential pass over the
+    // capture, true when it's dissected again (for display, say). State built across frames should
+    // only be updated when this is false.
+    pub unsafe fn visited(&self) -> bool {
+        let fd = (*self.pinfo).fd;
+        !fd.is_null() && (*fd).visited() != 0
+    }
+
+    // Hand `buffer` to the dissector registered as `dissector` (a protocol of this plugin, by its
+    // filter name, or any other registered dissector), passing `data` through to it, and return
+    // how many bytes it consumed. Its item goes next to this protocol's own (as TCP's follows IP's),
+    // and it shows up in the frame's protocol list. `None` when there's no such dissector.
+    pub unsafe fn call_protocol(
+        &mut self,
+        dissector: &str,
+        buffer: SubBuffer,
+        data: *mut c_void,
+    ) -> Option<c_int> {
+        let name = CString::new(dissector).ok()?;
+        let handle = find_dissector(name.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+
+        let tvb = match buffer {
+            SubBuffer::Range { offset, length } => tvb_new_subset_length(self.tvb, offset, length),
+            SubBuffer::Bytes { bytes, name } => {
+                let length = c_int::try_from(bytes.len()).ok()?;
+                // Copied into the packet's memory pool, which outlives every tvb made for the
+                // packet; the caller's bytes may not
+                let copy = wmem_memdup((*self.pinfo).pool, bytes.as_ptr() as *const c_void, bytes.len());
+                let tvb = tvb_new_child_real_data(self.tvb, copy as *const u8, length as c_uint, length);
+                let name = CString::new(name).ok()?;
+                // Wireshark keeps the name pointer, so it has to outlive the packet as well
+                let name = wmem_memdup((*self.pinfo).pool, name.as_ptr() as *const c_void, name.as_bytes_with_nul().len());
+                add_new_data_source(self.pinfo, tvb, name as *const c_char);
+                tvb
+            }
+        };
+
+        CALL_DEPTH += 1;
+        let consumed = call_dissector_with_data(handle, tvb, self.pinfo, self.root, data);
+        CALL_DEPTH -= 1;
+        Some(consumed)
     }
 
     // Get a reference to the top level item that the subtree is rooted off of
@@ -1062,6 +1281,16 @@ pub unsafe extern "C" fn proto_register_foo() {
             def.num_ett_fields
         );
 
+        proto.tcp_pdus = def.tcp_pdus;
+
+        if let Some(routine) = def.init_routine {
+            let routines = &mut *std::ptr::addr_of_mut!(INIT_ROUTINES);
+            if routines.is_empty() {
+                register_init_routine(Some(init_routines));
+            }
+            routines.push(routine);
+        }
+
         // Register all field definitions
         for field in def.fields.iter() {
             proto.register_field(
@@ -1094,7 +1323,7 @@ pub unsafe extern "C" fn proto_reg_handoff() {
         // Register the dissector's match conditions for this protocol
         let match_defs = proto.match_definitions.take().unwrap();
 
-        let handle = create_dissector_handle(Some(dissection_dispatcher), proto.get_proto_handle());
+        let handle = proto.handle;
 
         temp_stor.push((handle, match_defs));
     }
@@ -1117,6 +1346,16 @@ pub unsafe extern "C" fn proto_reg_handoff() {
                         *handle,
                     );
                 }
+                WiresharkMatchType::UInt32WithPreference(value) => {
+                    dissector_add_uint_with_preference(id_string, *value, *handle);
+                }
+                WiresharkMatchType::RangeWithPreference(value) => {
+                    dissector_add_uint_range_with_preference(
+                        id_string,
+                        plugref.as_ref().borrow_mut().alloc_string(value.as_str()),
+                        *handle,
+                    );
+                }
             }
         }
     }
@@ -1127,7 +1366,7 @@ pub unsafe extern "C" fn dissection_dispatcher(
     tvb: *mut tvbuff,
     pinfo: *mut _packet_info,
     tree: *mut _proto_node,
-    _data: *mut c_void,
+    data: *mut c_void,
 ) -> c_int {
     // Don't call the dissector if we don't have a packet
     if pinfo.is_null() {
@@ -1139,15 +1378,77 @@ pub unsafe extern "C" fn dissection_dispatcher(
 
     // Get the protocol that's being dissected
     let name = CStr::from_ptr((*pinfo).current_proto);
-    let proto = plugref.get_registered_protocol(name.to_str().unwrap());
+    let Some(proto) = plugref.protocols.get(name.to_str().unwrap_or_default()) else {
+        return 0;
+    };
 
-    // Clear the info column and set the protocol column to the name of the dissector
+    // Set the protocol column to the name of the dissector, and clear the info column unless
+    // another protocol of this plugin called this one
     let cinfo = (*pinfo).cinfo;
     col_set_str(cinfo, COL_PROTOCOL as i32, proto.id);
-    col_clear(cinfo, COL_INFO as i32);
+    if CALL_DEPTH == 0 {
+        col_clear(cinfo, COL_INFO as i32);
+    }
 
-    let dissector = proto.start_dissector(tvb, pinfo, tree, 0, 0, -1);
-    (proto.dissector_fn)(dissector);
+    match proto.tcp_pdus {
+        Some(tcp_pdus) if (*pinfo).ptype == port_type_PT_TCP && CALL_DEPTH == 0 => {
+            let mut context = PduContext { proto, data };
+            tcp_dissect_pdus(
+                tvb,
+                pinfo,
+                tree,
+                true,
+                tcp_pdus.fixed_len,
+                Some(tcp_pdu_len),
+                Some(tcp_pdu_dispatcher),
+                &mut context as *mut PduContext as *mut c_void,
+            );
+        }
+        _ => {
+            let dissector = proto.start_dissector(tvb, pinfo, tree, 0, 0, -1, data);
+            (proto.dissector_fn)(dissector);
+        }
+    }
 
+    tvb_captured_length(tvb) as i32
+}
+
+// What `tcp_dissect_pdus` hands back to `tcp_pdu_len` and `tcp_pdu_dispatcher`
+struct PduContext<'a> {
+    proto: &'a WiresharkProtocol,
+    data: *mut c_void,
+}
+
+// `tcp_dissect_pdus`'s PDU length callback: the protocol's `TcpPdus::pdu_len` over the bytes from
+// `offset` on
+unsafe extern "C" fn tcp_pdu_len(
+    _pinfo: *mut packet_info,
+    tvb: *mut tvbuff_t,
+    offset: c_int,
+    data: *mut c_void,
+) -> c_uint {
+    let context = &*(data as *const PduContext);
+    let Some(tcp_pdus) = context.proto.tcp_pdus else {
+        return 0;
+    };
+    let length = tvb_captured_length_remaining(tvb, offset).max(0);
+    let bytes = TvBuff::resolve_slice_offset(tvb, offset, length);
+    match (tcp_pdus.pdu_len)(bytes) {
+        // Wireshark can't make progress on a zero-length PDU, so the rest becomes one
+        0 => tvb_reported_length_remaining(tvb, offset).max(1) as c_uint,
+        length => length,
+    }
+}
+
+// `tcp_dissect_pdus`'s PDU callback: dissect one PDU with the protocol's own callback
+unsafe extern "C" fn tcp_pdu_dispatcher(
+    tvb: *mut tvbuff_t,
+    pinfo: *mut packet_info,
+    tree: *mut proto_tree,
+    data: *mut c_void,
+) -> c_int {
+    let context = &*(data as *const PduContext);
+    let dissector = context.proto.start_dissector(tvb, pinfo, tree, 0, 0, -1, context.data);
+    (context.proto.dissector_fn)(dissector);
     tvb_captured_length(tvb) as i32
 }
